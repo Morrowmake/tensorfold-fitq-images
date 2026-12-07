@@ -9,7 +9,7 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates curl git xz-utils && \
+    apt-get install -y --no-install-recommends binutils ca-certificates curl git xz-utils && \
     rm -rf /var/lib/apt/lists/*
 
 ARG ZIG_VERSION=0.17.0
@@ -47,13 +47,15 @@ RUN --mount=type=cache,id=tensorfold-zig-inkling2,target=/root/.cache/zig \
     /opt/zig/zig build \
       -Dnvcc=/usr/local/cuda/bin/nvcc \
       -Dsm="${SM}" \
+      -Dtarget=x86_64-linux-gnu.2.28 \
       -Dcpu="${ZIG_CPU}" \
       -Doptimize=fast \
       -Dstrip=true \
       --prefix /opt/tensorfold \
       -j"${BUILD_JOBS}" \
       native && \
-    test -x /opt/tensorfold/native/bin/tensorfold-native
+    test -x /opt/tensorfold/native/bin/tensorfold-native && \
+    ! objdump -d /opt/tensorfold/native/bin/tensorfold-native | grep -qE '%k[0-7]|%zmm'
 
 ARG XGRAMMAR_REPO=https://github.com/mlc-ai/xgrammar
 ARG XGRAMMAR_TAG=v0.2.8
@@ -65,10 +67,13 @@ RUN --mount=type=cache,id=tensorfold-zig-inkling2,target=/root/.cache/zig \
     cd /tensorfold && \
     /opt/zig/zig build grammar \
       -Dxgrammar=/opt/xgrammar \
+      -Dtarget=x86_64-linux-gnu.2.28 \
+      -Dcpu="${ZIG_CPU}" \
       -Doptimize=fast \
       --prefix /opt/tensorfold \
       -j"${BUILD_JOBS}" && \
     test -s /opt/tensorfold/native/lib/libtfgrammar.so && \
+    ! objdump -d /opt/tensorfold/native/lib/libtfgrammar.so | grep -qE '%k[0-7]|%zmm' && \
     mkdir -p /opt/tensorfold/share/doc/tensorfold/LICENSES-grammar && \
     cp /opt/xgrammar/LICENSE /opt/tensorfold/share/doc/tensorfold/LICENSES-grammar/xgrammar-Apache-2.0.txt && \
     cp /opt/xgrammar/NOTICE /opt/tensorfold/share/doc/tensorfold/LICENSES-grammar/xgrammar-NOTICE.txt && \
