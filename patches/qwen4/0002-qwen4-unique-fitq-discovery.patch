@@ -1,0 +1,144 @@
+diff --git a/zig/src/families/qwen4/dflash2_config.zig b/zig/src/families/qwen4/dflash2_config.zig
+index cf97aae..e16975b 100644
+--- a/zig/src/families/qwen4/dflash2_config.zig
++++ b/zig/src/families/qwen4/dflash2_config.zig
+@@ -353,8 +353,9 @@ pub fn resolveFitqPath(gpa: std.mem.Allocator, io: std.Io, dir_or_file: []const
+     errdefer if (found) |f| gpa.free(f);
+     var it = d.iterate();
+     while (try it.next(io)) |entry| {
+-        if (entry.kind != .file) continue;
+         if (!std.mem.endsWith(u8, entry.name, ".fitq")) continue;
++        const st = d.statFile(io, entry.name, .{}) catch continue;
++        if (st.kind != .file) continue;
+         if (found != null) return error.DrafterFolderAmbiguous;
+         found = try std.fs.path.join(gpa, &.{ dir_or_file, entry.name });
+     }
+diff --git a/zig/src/families/qwen4/fitq_pack.zig b/zig/src/families/qwen4/fitq_pack.zig
+index f82eaf9..7eecc08 100644
+--- a/zig/src/families/qwen4/fitq_pack.zig
++++ b/zig/src/families/qwen4/fitq_pack.zig
+@@ -10,12 +10,42 @@ const moe = @import("moe_quant.zig");
+ 
+ pub const filename = "model.fitq";
+ 
+-/// True when `path` contains a regular `model.fitq` file.
++fn isRegularFile(dir: std.Io.Dir, io: std.Io, name: []const u8) bool {
++    const stat = dir.statFile(io, name, .{}) catch return false;
++    return stat.kind == .file;
++}
++
++/// Resolves the FITQ checkpoint file in `path`: prefers `model.fitq`, else a unique `*.fitq` regular file.
++pub fn resolveFile(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
++    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return error.FileNotFound;
++    defer dir.close(io);
++    if (isRegularFile(dir, io, filename)) return std.fs.path.join(a, &.{ path, filename });
++    var found: ?[]u8 = null;
++    errdefer if (found) |f| a.free(f);
++    var it = dir.iterate();
++    while (try it.next(io)) |entry| {
++        if (!std.mem.endsWith(u8, entry.name, fitq.file_extension)) continue;
++        if (!isRegularFile(dir, io, entry.name)) continue;
++        if (found != null) return error.AmbiguousFitqFolder;
++        found = try std.fs.path.join(a, &.{ path, entry.name });
++    }
++    return found orelse error.FileNotFound;
++}
++
++/// True when `path` contains `model.fitq` or a unique `*.fitq` regular file.
+ pub fn marked(io: std.Io, path: []const u8) bool {
+-    var dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch return false;
++    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return false;
+     defer dir.close(io);
+-    const stat = dir.statFile(io, filename, .{}) catch return false;
+-    return stat.kind == .file;
++    if (isRegularFile(dir, io, filename)) return true;
++    var count: usize = 0;
++    var it = dir.iterate();
++    while (it.next(io) catch return false) |entry| {
++        if (!std.mem.endsWith(u8, entry.name, fitq.file_extension)) continue;
++        if (!isRegularFile(dir, io, entry.name)) continue;
++        count += 1;
++        if (count > 1) return false;
++    }
++    return count == 1;
+ }
+ 
+ /// Maps a FITQ 1.0 matrix record (`packed` t2..t6 or `plain8`) to its CUDA code index (0..7).
+@@ -267,3 +297,30 @@ test "Qwen4 FITQ marked detects model.fitq and decodeInt8Row matches SPEC §5.3"
+     try std.testing.expectEqual(quant.convert.bf16(-78.0 * 0.25), row1[2]);
+     try std.testing.expectEqual(quant.convert.bf16(0.0), row1[3]);
+ }
++
++test "Qwen4 FITQ resolveFile and marked discover unique renamed *.fitq without symlinks" {
++    const a = std.testing.allocator;
++    const io = std.testing.io;
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
++    defer a.free(dir);
++    try std.testing.expect(!marked(io, dir));
++    try std.testing.expectError(error.FileNotFound, resolveFile(a, io, dir));
++
++    try tmp.dir.writeFile(io, .{ .sub_path = "Qwen4-35B-A3B-FITQ-5.00bpw-Morrowmake.fitq", .data = "FITQ" });
++    try std.testing.expect(marked(io, dir));
++    const got = try resolveFile(a, io, dir);
++    defer a.free(got);
++    try std.testing.expect(std.mem.endsWith(u8, got, "/Qwen4-35B-A3B-FITQ-5.00bpw-Morrowmake.fitq"));
++
++    try tmp.dir.writeFile(io, .{ .sub_path = "second.fitq", .data = "FITQ" });
++    try std.testing.expect(!marked(io, dir));
++    try std.testing.expectError(error.AmbiguousFitqFolder, resolveFile(a, io, dir));
++
++    try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = "FITQ" });
++    try std.testing.expect(marked(io, dir));
++    const pref = try resolveFile(a, io, dir);
++    defer a.free(pref);
++    try std.testing.expect(std.mem.endsWith(u8, pref, "/model.fitq"));
++}
+diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
+index 103f26e..069a3c2 100644
+--- a/zig/src/families/qwen4/native_host.zig
++++ b/zig/src/families/qwen4/native_host.zig
+@@ -111,20 +111,19 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+             }
+             return null;
+         }
+-        fn fileSizeIn(a: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8) u64 {
+-            const fp = std.fs.path.join(a, &.{ dir, name }) catch return 0;
+-            defer a.free(fp);
+-            const st = std.Io.Dir.cwd().statFile(io, fp, .{}) catch return 0;
+-            return st.size;
++        fn fileSize(io: std.Io, path: []const u8) u64 {
++            const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return 0;
++            return if (st.kind == .file) st.size else 0;
+         }
+         fn fitqFileBytes(a: std.mem.Allocator, io: std.Io, dir: []const u8) u64 {
+-            return fileSizeIn(a, io, dir, "model.fitq");
++            const fp = @import("fitq_pack.zig").resolveFile(a, io, dir) catch return 0;
++            defer a.free(fp);
++            return fileSize(io, fp);
+         }
+         fn drafterFileBytes(a: std.mem.Allocator, io: std.Io, dir: []const u8) u64 {
+-            const direct = fileSizeIn(a, io, dir, "drafter.fitq");
+-            if (direct > 0) return direct;
+-            const st = std.Io.Dir.cwd().statFile(io, dir, .{}) catch return 0;
+-            return if (st.kind == .file) st.size else 0;
++            const fp = @import("dflash2_config.zig").resolveFitqPath(a, io, dir) catch return 0;
++            defer a.free(fp);
++            return fileSize(io, fp);
+         }
+         fn prefillStepCandidates(cap: usize, room: u64, streams: usize, drafter_on: bool, fitq_bytes: u64, out: *[4]usize) usize {
+             const limit = @max(@as(usize, 1), @min(cap, cuda_prefill_cap));
+diff --git a/zig/src/families/qwen4/reader.zig b/zig/src/families/qwen4/reader.zig
+index 536e533..e0b97cf 100644
+--- a/zig/src/families/qwen4/reader.zig
++++ b/zig/src/families/qwen4/reader.zig
+@@ -44,7 +44,7 @@ pub const Reader = struct {
+         return out;
+     }
+     pub fn openFitq(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const cfg.Config, p: *cfg.Problem) !Reader {
+-        const path = try std.fs.path.join(a, &.{ dir, fitq_pack.filename });
++        const path = try fitq_pack.resolveFile(a, io, dir);
+         defer a.free(path);
+         var why: fitq.Why = .{};
+         var file = fitq.File.open(a, io, path, .{ .why = &why }) catch |err| {
